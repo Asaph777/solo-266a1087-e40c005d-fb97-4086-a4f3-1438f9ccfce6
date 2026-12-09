@@ -9,29 +9,40 @@
   * 所有帧 blend_op=SOURCE（帧 RGBA 整体覆盖矩形区域）、dispose_op=NONE；
   * 因此“第 j 帧合成后的整幅 RGBA”就是把各帧矩形依次原样拷贝到画布上。
 
-换帧做法：
-  1. 把两份输入都逐 chunk 校验到文件末尾（长度边界 + 每块 CRC），并完整解压、
-     反滤波、合成出每一帧的全画布 RGBA 状态；
-  2. 将目标帧的合成状态整体替换为替换 PNG 解码出的 RGBA（要求同画布、
-     8 位、非隔行、RGBA）；
-  3. 把全部帧以“全画布 + SOURCE + NONE”重新编码为 APNG，帧数、每帧
+换帧做法（流式管线，未压缩像素内存峰值只与画布大小有关、与帧数无关）：
+  1. 第一遍走查：逐 chunk 校验长度边界与 CRC 到文件末尾，并解析 IHDR/acTL/
+     fcTL 与序列号、帧区域越界等结构问题；只保留每帧的元数据与图像数据在
+     源字节中的区间（不保存任何一帧的全画布 RGBA，也不复制 chunk 载荷）；
+  2. 完整校验并解码替换 PNG（要求同画布、8 位、非隔行、RGBA）；
+  3. 第二遍逐帧流式合成：全程只维护一块全画布 RGBA、当前帧矩形像素与
+     至多一个 dispose 备份；每帧解码→按 dispose/blend 合成→立即把该帧
+     成片编码并写入输出，随后释放该帧像素；目标帧直接写入替换图 RGBA；
+  4. 输出仍为“全画布 + SOURCE + NONE”重编码 APNG，帧数、每帧
      delay_num/delay_den、acTL num_plays 全部原样保留。
 
 这样目标帧成片像素与替换图逐字节一致；其余帧的合成 RGBA 与原动画完全相同
-（PNG 为无损编码，重编码不改变像素）。
+（PNG 为无损编码，重编码不改变像素）。由于任一时刻只存在常数块画布大小的
+未压缩像素缓冲，长片（帧数很多）不会推高换帧的像素内存峰值。
+
+注意：load_apng()/composite_states() 仍会一次性物化全部合成状态，仅供
+CLI inspect 与 tests/verify_output.py 回读校验使用；网页/API 的换帧路径
+走 plan_apng() + render_replacement() 流式管线。
 """
 
 from __future__ import annotations
 
 import argparse
 import base64
+import io
 import json
+import os
 import struct
 import sys
+import tempfile
 import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import BinaryIO, Dict, List, Optional, Sequence, Tuple
 
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
@@ -368,6 +379,9 @@ class Frame:
     fc_offset: int
     data_offsets: List[int] = field(default_factory=list)
     compressed: bytearray = field(default_factory=bytearray)
+    # 流式路径专用：该帧图像载荷在源文件字节中的 [start, end) 区间。
+    # IDAT 区间即 chunk 数据区；fdAT 区间已跳过开头 4 字节序列号。
+    data_ranges: List[Tuple[int, int]] = field(default_factory=list)
 
     @property
     def delay_seconds(self) -> float:
@@ -500,11 +514,19 @@ def _render_frame(canvas: bytearray, canvas_w: int, frame: Frame,
     )
 
 
-def composite_states(frames: Sequence[Frame], width: int, height: int,
-                    label: str) -> List[bytes]:
-    """按 APNG 处置/混合规则计算每一帧显示后的整幅画布 RGBA。"""
+def iter_composited_states(frames: Sequence[Frame], width: int, height: int,
+                           label: str,
+                           source: Optional[bytes] = None):
+    """逐帧合成，生成 ``(frame, full_canvas_rgba)``。
+
+    全程只复用一块画布；每个产出的状态是当时画布的 bytes 快照，调用方必须
+    在取下一帧之前用完（流式换帧路径会立刻编码/出缩略图并释放）。
+
+    若给出 ``source``，帧的压缩数据不预先保存在 ``frame.compressed`` 中，
+    而是按 ``frame.data_ranges`` 从源字节里逐帧抽取——任一时刻只持有
+    当前帧的压缩流与像素缓冲，与帧数无关。
+    """
     canvas = bytearray(width * height * 4)
-    states: List[bytes] = []
     previous_backup: Optional[bytes] = None
 
     for j, frame in enumerate(frames):
@@ -524,16 +546,36 @@ def composite_states(frames: Sequence[Frame], width: int, height: int,
                     file=label, offset=prev.fc_offset, code="bad_dispose",
                 )
 
-        # 备份当前帧渲染前的矩形（供下一帧 dispose=PREVIOUS）
-        current_backup = _copy_rect(canvas, width, frame)
+        # 仅当本帧声明 dispose=PREVIOUS 时才需要备份渲染前矩形
+        # （备份将在下一帧开头用于恢复）。
+        current_backup: Optional[bytes]
+        if frame.dispose == DISPOSE_PREVIOUS:
+            current_backup = _copy_rect(canvas, width, frame)
+        else:
+            current_backup = None
+
+        if source is not None and frame.data_ranges and not frame.compressed:
+            comp = bytearray()
+            for start, end in frame.data_ranges:
+                comp.extend(source[start:end])
+            frame.compressed = comp
 
         pixels = _decode_frame_pixels(frame, label)
         _render_frame(canvas, width, frame, pixels)
-        states.append(bytes(canvas))
+        yield frame, bytes(canvas)
 
         previous_backup = current_backup
 
-    return states
+
+def composite_states(frames: Sequence[Frame], width: int, height: int,
+                    label: str) -> List[bytes]:
+    """按 APNG 处置/混合规则计算每一帧显示后的整幅画布 RGBA（物化全部状态）。
+
+    仅供校验/回读/CLI inspect 使用；换帧热路径使用 iter_composited_states
+    以保持像素内存与帧数无关。
+    """
+    return [state for _frame, state in
+            iter_composited_states(frames, width, height, label)]
 
 
 def load_apng(data: bytes, label: str = "APNG") -> Animation:
@@ -679,6 +721,175 @@ def load_apng(data: bytes, label: str = "APNG") -> Animation:
                      states=states, chunks=chunks)
 
 
+# ---------------------------------------------------------------------------
+# 流式换帧：第一遍结构计划（不物化任何帧像素）
+# ---------------------------------------------------------------------------
+
+@dataclass
+class ApngPlan:
+    """一次严格走查得到的动画结构与每帧图像数据区间。
+
+    frames 中的 Frame 只带元数据与 data_ranges（源字节区间），
+    compressed 为空——像素解码在第二遍流式合成时逐帧进行。
+    """
+
+    width: int
+    height: int
+    num_plays: int
+    num_frames_acTL: Optional[int]
+    frames: List[Frame]
+    source_len: int
+
+
+def plan_apng(data: bytes, label: str = "APNG") -> ApngPlan:
+    """逐 chunk 严格校验到文件末尾并解析动画结构。
+
+    与 load_apng 的区别：不解压/反滤波/合成像素，也不保留各 chunk 的载荷
+    副本；只记录每帧图像数据在 ``data`` 中的区间，供 render_replacement
+    逐帧抽取。CRC、截断、序列号、越界等校验与报错偏移与 load_apng 完全一致。
+    """
+    chunks = walk_chunks(data, label)
+    ihdr = chunks[0]
+    width, height = validate_ihdr(ihdr, label)
+
+    actl = next((c for c in chunks if c.ctype == b"acTL"), None)
+    num_plays = 0
+    num_frames_actl: Optional[int] = None
+    if actl is not None:
+        if len(actl.data) != 8:
+            raise ValidationError(
+                f"acTL 数据长度应为 8 字节，实际 {len(actl.data)}",
+                file=label, offset=actl.offset, code="bad_actl",
+            )
+        num_frames_actl, num_plays = struct.unpack(">II", actl.data)
+        if num_frames_actl == 0:
+            raise ValidationError(
+                "acTL 中 num_frames=0，不是有效的 APNG",
+                file=label, offset=actl.offset, code="bad_actl",
+            )
+
+    frames: List[Frame] = []
+    seen_sequences: Dict[int, int] = {}
+    expected_seq = 0
+    current: Optional[Frame] = None
+
+    for ch in chunks[1:]:
+        t = ch.ctype
+        if t == b"fcTL":
+            frame = _parse_fctl(ch, len(frames), label)
+            if frame.seq in seen_sequences:
+                raise ValidationError(
+                    f"fcTL 序列号 {frame.seq} 与偏移 "
+                    f"{seen_sequences[frame.seq]} 的块重复",
+                    file=label, offset=ch.offset, code="bad_sequence",
+                )
+            if frame.seq != expected_seq:
+                raise ValidationError(
+                    f"fcTL 序列号应为 {expected_seq}，实际 {frame.seq}；"
+                    f"APNG 序列号不连续",
+                    file=label, offset=ch.offset, code="bad_sequence",
+                )
+            seen_sequences[frame.seq] = ch.offset
+            expected_seq += 1
+
+            if frame.width <= 0 or frame.height <= 0:
+                raise ValidationError(
+                    f"第 {frame.index} 帧 fcTL 宽高为 "
+                    f"{frame.width}x{frame.height}，必须为正数",
+                    file=label, offset=ch.offset, code="frame_out_of_bounds",
+                )
+            if (frame.x < 0 or frame.y < 0
+                    or frame.x + frame.width > width
+                    or frame.y + frame.height > height):
+                raise ValidationError(
+                    f"第 {frame.index} 帧区域 {frame.width}x{frame.height}@"
+                    f"({frame.x},{frame.y}) 越出画布 {width}x{height}："
+                    f"右边界 x+w={frame.x + frame.width}，"
+                    f"下边界 y+h={frame.y + frame.height}",
+                    file=label, offset=ch.offset,
+                    code="frame_out_of_bounds",
+                )
+            if frame.dispose not in (0, 1, 2):
+                raise ValidationError(
+                    f"第 {frame.index} 帧 dispose_op={frame.dispose} 非法"
+                    f"（应为 0/1/2）",
+                    file=label, offset=ch.offset, code="bad_dispose",
+                )
+            if frame.blend not in (0, 1):
+                raise ValidationError(
+                    f"第 {frame.index} 帧 blend_op={frame.blend} 非法"
+                    f"（应为 0/1）",
+                    file=label, offset=ch.offset, code="bad_blend",
+                )
+            frames.append(frame)
+            current = frame
+
+        elif t == b"IDAT":
+            if current is None:
+                # 没有 fcTL 的普通 PNG：按铺满画布的单帧处理
+                current = Frame(
+                    index=0, seq=0, width=width, height=height, x=0, y=0,
+                    delay_num=1, delay_den=100, dispose=DISPOSE_NONE,
+                    blend=BLEND_SOURCE, fc_offset=ch.offset,
+                )
+                frames.append(current)
+                expected_seq = 1
+            current.data_offsets.append(ch.offset)
+            # IDAT 数据区 = [length 字段偏移 + 8, CRC 字段偏移)
+            current.data_ranges.append((ch.offset + 8, ch.crc_offset))
+
+        elif t == b"fdAT":
+            if current is None:
+                raise ValidationError(
+                    "fdAT 块之前没有对应的 fcTL 块",
+                    file=label, offset=ch.offset, code="bad_structure",
+                )
+            if len(ch.data) < 4:
+                raise ValidationError(
+                    "fdAT 数据至少包含 4 字节序列号",
+                    file=label, offset=ch.offset, code="bad_fdAT",
+                )
+            seq = u32be(ch.data, 0)
+            if seq in seen_sequences:
+                raise ValidationError(
+                    f"fdAT 序列号 {seq} 与偏移 "
+                    f"{seen_sequences[seq]} 的块重复",
+                    file=label, offset=ch.offset, code="bad_sequence",
+                )
+            if seq != expected_seq:
+                raise ValidationError(
+                    f"fdAT 序列号应为 {expected_seq}，实际 {seq}；"
+                    f"APNG 序列号不连续",
+                    file=label, offset=ch.offset, code="bad_sequence",
+                )
+            seen_sequences[seq] = ch.offset
+            expected_seq += 1
+            current.data_offsets.append(ch.offset)
+            # fdAT 数据前 4 字节是序列号，图像载荷从 +12（相对 chunk 起点）开始
+            current.data_ranges.append((ch.offset + 12, ch.crc_offset))
+
+        # 其余 ancillary chunk（PLTE/tRNS/gAMA/...）已通过 CRC 校验，忽略
+
+    if not frames:
+        raise ValidationError(
+            "文件中没有任何图像数据（缺少 IDAT）",
+            file=label, offset=chunks[-1].offset, code="no_image",
+        )
+
+    if num_frames_actl is not None and num_frames_actl != len(frames):
+        actl_chunk = next(c for c in chunks if c.ctype == b"acTL")
+        raise ValidationError(
+            f"acTL 声明 num_frames={num_frames_actl}，但实际帧数量为 "
+            f"{len(frames)}，两者不一致",
+            file=label, offset=actl_chunk.offset, code="frame_count_mismatch",
+        )
+
+    return ApngPlan(
+        width=width, height=height, num_plays=num_plays,
+        num_frames_acTL=num_frames_actl, frames=frames, source_len=len(data),
+    )
+
+
 def load_static_png(data: bytes, label: str = "替换 PNG") -> Tuple[int, int, bytes]:
     """严格校验静态替换 PNG 并解码为 8 位 RGBA 像素。"""
     chunks = walk_chunks(data, label)
@@ -806,70 +1017,151 @@ def resolve_frame_index(frame_value: int, frame_count: int,
     return frame_value
 
 
-def replace_frame(apng_bytes: bytes, png_bytes: bytes, frame_index: int,
-                  *, apng_label: str = "APNG", png_label: str = "替换 PNG",
-                  make_previews: bool = True) -> ReplaceResult:
-    """完整校验两份输入并生成换帧后的 APNG。frame_index 为 0 基。"""
-    anim = load_apng(apng_bytes, apng_label)
-    pw, ph, replacement = load_static_png(png_bytes, png_label)
+@dataclass
+class ReplaceReport:
+    """流式换帧的结果元数据与预览（不包含成片字节，成片直接写入 sink/文件）。"""
 
-    if (pw, ph) != (anim.width, anim.height):
-        # 找到替换图 IHDR 偏移用于定位
+    output_bytes: int
+    width: int
+    height: int
+    frame_count: int
+    num_plays: int
+    replaced_index: int
+    delays: List[Tuple[int, int]]
+    replacement_thumb: str = ""
+    output_thumbs: List[str] = field(default_factory=list)
+    replacement_rgba: bytes = b""
+
+
+def render_replacement(plan: ApngPlan, apng_bytes: bytes, png_bytes: bytes,
+                       frame_index: int, sink: BinaryIO, *,
+                       apng_label: str = "APNG", png_label: str = "替换 PNG",
+                       make_previews: bool = True) -> ReplaceReport:
+    """按结构计划流式换帧，把成片 APNG 写入 ``sink``（文件或 BytesIO）。
+
+    像素内存复杂度为 O(画布宽×高)：一块合成画布 + 当前帧缓冲 + 替换图缓冲，
+    与帧数无关；输出 chunk 逐帧写出，不在内存累积整片。任何校验/解码失败都
+    抛出 ValidationError，调用方应丢弃已写入的半成品目标。
+    """
+    width, height = plan.width, plan.height
+    frame_count = len(plan.frames)
+
+    # 替换图完整校验 + 解码（常数块画布像素），并核对画布尺寸。
+    pw, ph, replacement = load_static_png(png_bytes, png_label)
+    if (pw, ph) != (width, height):
+        # 重新走查仅为取替换图 IHDR 偏移用于定位（load_static_png 已校验过 CRC）
         png_chunks = walk_chunks(png_bytes, png_label)
         ihdr_off = png_chunks[0].offset if png_chunks else 0
         raise ValidationError(
-            f"画布尺寸不一致：APNG 画布为 {anim.width}x{anim.height}，"
+            f"画布尺寸不一致：APNG 画布为 {width}x{height}，"
             f"替换 PNG 为 {pw}x{ph}；两者必须同画布大小",
             file=png_label, offset=ihdr_off, code="dimension_mismatch",
         )
 
-    if not (0 <= frame_index < len(anim.frames)):
+    if not (0 <= frame_index < frame_count):
         raise ValidationError(
-            f"帧号越界：共 {len(anim.frames)} 帧，0 基索引范围 "
-            f"0..{len(anim.frames) - 1}，收到 {frame_index}",
+            f"帧号越界：共 {frame_count} 帧，0 基索引范围 "
+            f"0..{frame_count - 1}，收到 {frame_index}",
             file=apng_label, offset=None, code="frame_number_out_of_range",
         )
 
-    output_states = list(anim.states)
-    output_states[frame_index] = replacement  # 新画面与替换图完全一致
+    output_thumbs: List[str] = []
+    replacement_thumb = (
+        thumbnail_data_uri(replacement, width, height) if make_previews else ""
+    )
 
-    specs = [
-        FrameSpec(
-            rgba=state, width=anim.width, height=anim.height, x=0, y=0,
-            delay_num=anim.frames[j].delay_num,
-            delay_den=anim.frames[j].delay_den,
-            dispose=DISPOSE_NONE, blend=BLEND_SOURCE,
+    written = 0
+
+    def write_chunk(blob: bytes) -> None:
+        nonlocal written
+        sink.write(blob)
+        written += len(blob)
+
+    # 容器头：签名 + IHDR + acTL（帧数/循环照旧）
+    write_chunk(PNG_SIGNATURE)
+    write_chunk(make_chunk(
+        b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)))
+    write_chunk(make_chunk(
+        b"acTL", struct.pack(">II", frame_count, plan.num_plays & 0xFFFFFFFF)))
+
+    out_seq = 0
+    # 逐帧合成原片状态；同一轮里把该帧的成片（目标帧用替换图）编码写出。
+    for j, (frame, state) in enumerate(iter_composited_states(
+            plan.frames, width, height, apng_label, source=apng_bytes)):
+        out_rgba = replacement if j == frame_index else state
+
+        fctl = struct.pack(
+            ">IIIIIHHBB",
+            out_seq, width, height, 0, 0,
+            frame.delay_num & 0xFFFF, frame.delay_den & 0xFFFF,
+            DISPOSE_NONE, BLEND_SOURCE,
         )
-        for j, state in enumerate(output_states)
-    ]
-    output = encode_apng(anim.width, anim.height, specs,
-                         num_plays=anim.num_plays)
+        write_chunk(make_chunk(b"fcTL", fctl))
+        out_seq += 1
 
-    result = ReplaceResult(
+        # 与原重编码路径相同的自适应滤波 + zlib（无损，像素不变）；
+        # raw 与压缩结果都只有单帧/单画布大小。
+        raw = build_filtered_raw(out_rgba, width, height, 4)
+        image_data = zlib.compress(raw, 9)
+        if j == 0:
+            # 首帧图像数据走 IDAT（其 fcTL 已在前面写出）
+            write_chunk(make_chunk(b"IDAT", image_data))
+        else:
+            write_chunk(make_chunk(
+                b"fdAT", struct.pack(">I", out_seq) + image_data))
+            out_seq += 1
+
+        if make_previews:
+            output_thumbs.append(thumbnail_data_uri(out_rgba, width, height))
+
+    write_chunk(make_chunk(b"IEND", b""))
+
+    return ReplaceReport(
+        output_bytes=written,
+        width=width,
+        height=height,
+        frame_count=frame_count,
+        num_plays=plan.num_plays,
+        replaced_index=frame_index,
+        delays=[(f.delay_num, f.delay_den) for f in plan.frames],
+        replacement_thumb=replacement_thumb,
+        output_thumbs=output_thumbs,
+        replacement_rgba=replacement,
+    )
+
+
+def replace_frame(apng_bytes: bytes, png_bytes: bytes, frame_index: int,
+                  *, apng_label: str = "APNG", png_label: str = "替换 PNG",
+                  make_previews: bool = True) -> ReplaceResult:
+    """完整校验两份输入并生成换帧后的 APNG（兼容旧的字节返回接口）。
+
+    网页与 CLI 的热路径已改用 plan_apng() + render_replacement() 直接写文件；
+    本包装把流式成片收进 BytesIO 并仍返回 ReplaceResult，供旧调用方/测试使用。
+    换帧过程不物化全部帧的合成 RGBA，像素内存峰值与帧数无关。
+    """
+    plan = plan_apng(apng_bytes, apng_label)
+    sink = io.BytesIO()
+    report = render_replacement(
+        plan, apng_bytes, png_bytes, frame_index, sink,
+        apng_label=apng_label, png_label=png_label,
+        make_previews=make_previews,
+    )
+    output = sink.getvalue()
+    return ReplaceResult(
         output=output,
         output_bytes=len(output),
-        width=anim.width,
-        height=anim.height,
-        frame_count=len(anim.frames),
-        num_plays=anim.num_plays,
-        replaced_index=frame_index,
-        delays=[(f.delay_num, f.delay_den) for f in anim.frames],
-        original_states=anim.states,
-        replacement_rgba=replacement,
-        output_states=output_states,
+        width=report.width,
+        height=report.height,
+        frame_count=report.frame_count,
+        num_plays=report.num_plays,
+        replaced_index=report.replaced_index,
+        delays=report.delays,
+        original_states=[],
+        replacement_rgba=report.replacement_rgba,
+        output_states=[],
+        replacement_thumb=report.replacement_thumb,
+        output_thumbs=report.output_thumbs,
     )
-    if make_previews:
-        result.original_thumbs = [
-            thumbnail_data_uri(s, anim.width, anim.height)
-            for s in anim.states
-        ]
-        result.replacement_thumb = thumbnail_data_uri(
-            replacement, anim.width, anim.height)
-        result.output_thumbs = [
-            thumbnail_data_uri(s, anim.width, anim.height)
-            for s in output_states
-        ]
-    return result
 
 
 # ---------------------------------------------------------------------------
@@ -926,21 +1218,39 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         png_bytes = Path(args.png).read_bytes()
         label_a = Path(args.apng).name
         label_p = Path(args.png).name
-        anim = load_apng(apng_bytes, label_a)
-        index = resolve_frame_index(args.frame, len(anim.frames), args.base,
+        # 第一遍：严格校验 + 结构计划（不物化帧像素），并解析用户帧号
+        plan = plan_apng(apng_bytes, label_a)
+        index = resolve_frame_index(args.frame, len(plan.frames), args.base,
                                     file_label=label_a)
-        result = replace_frame(apng_bytes, png_bytes, index,
-                               apng_label=label_a, png_label=label_p)
-        Path(args.out).write_bytes(result.output)
+        # 流式渲染到同目录临时文件，成功后原子替换，失败不留半成品成片
+        out_path = Path(args.out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        _fd, tmp_name = tempfile.mkstemp(
+            prefix=".apng-replace-", suffix=".tmp", dir=str(out_path.parent))
+        os.close(_fd)
+        try:
+            with open(tmp_name, "wb") as sink:
+                report = render_replacement(
+                    plan, apng_bytes, png_bytes, index, sink,
+                    apng_label=label_a, png_label=label_p,
+                    make_previews=False,
+                )
+            os.replace(tmp_name, out_path)
+        except BaseException:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
         report = {
             "output": str(args.out),
-            "output_bytes": result.output_bytes,
-            "width": result.width,
-            "height": result.height,
-            "frame_count": result.frame_count,
-            "num_plays": result.num_plays,
-            "replaced_index": result.replaced_index,
-            "delays": result.delays,
+            "output_bytes": report.output_bytes,
+            "width": report.width,
+            "height": report.height,
+            "frame_count": report.frame_count,
+            "num_plays": report.num_plays,
+            "replaced_index": report.replaced_index,
+            "delays": report.delays,
         }
         if args.report:
             Path(args.report).write_text(

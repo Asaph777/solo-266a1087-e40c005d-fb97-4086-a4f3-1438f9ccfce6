@@ -16,7 +16,6 @@
 
 from __future__ import annotations
 
-import io
 import json
 import logging
 import os
@@ -33,8 +32,8 @@ from werkzeug.exceptions import RequestEntityTooLarge
 
 from apng_codec import (
     ValidationError,
-    load_apng,
-    replace_frame,
+    plan_apng,
+    render_replacement,
     resolve_frame_index,
 )
 
@@ -145,35 +144,52 @@ def process_uploads() -> Dict[str, Any]:
              apng_file.filename, len(apng_bytes), png_file.filename,
              len(png_bytes), frame_value, base)
 
-    # 先解析 APNG 以确定帧数，再把用户帧号换算为 0 基索引
-    anim = load_apng(apng_bytes, apng_label)
-    index = resolve_frame_index(frame_value, len(anim.frames), base,
+    # 第一遍：逐 chunk 严格校验 APNG 到文件末尾（CRC/截断/序列号/越界），
+    # 只得到结构计划与帧元数据，不物化任何一帧的全画布像素。
+    plan = plan_apng(apng_bytes, apng_label)
+    index = resolve_frame_index(frame_value, len(plan.frames), base,
                                file_label=apng_label)
-
-    result = replace_frame(
-        apng_bytes, png_bytes, index,
-        apng_label=apng_label, png_label=png_label,
-        make_previews=True,
-    )
 
     job_id = uuid.uuid4().hex
     job_dir = JOBS_DIR / job_id
-    job_dir.mkdir(parents=True, exist_ok=True)
+    JOBS_DIR.mkdir(parents=True, exist_ok=True)
+    # 成片先写到任务目录内的同卷临时文件；只有流式渲染完整成功——包括最后一帧
+    # 的解压/反滤波/合成——才原子改名为 job_dir/output.apng 并写 meta。
+    # 任何失败都删除临时文件且不创建任务目录，于是下载入口与 /download 均
+    # 不存在（422/404），下一单使用新的 job_id 照常处理。
+    tmp_path = JOBS_DIR / f".{job_id}.partial.apng"
+    try:
+        with open(tmp_path, "wb") as sink:
+            report = render_replacement(
+                plan, apng_bytes, png_bytes, index, sink,
+                apng_label=apng_label, png_label=png_label,
+                make_previews=True,
+            )
+        job_dir.mkdir(parents=True, exist_ok=True)
+        output_path = job_dir / "output.apng"
+        os.replace(tmp_path, output_path)
+    except BaseException:
+        try:
+            if tmp_path.is_file():
+                tmp_path.unlink()
+        except OSError:
+            pass
+        raise
+
     output_name = f"apng_replaced_frame{index}.apng"
-    (job_dir / "output.apng").write_bytes(result.output)
 
     meta = {
         "job_id": job_id,
         "output_name": output_name,
-        "output_bytes": result.output_bytes,
-        "width": result.width,
-        "height": result.height,
-        "frame_count": result.frame_count,
-        "num_plays": result.num_plays,
-        "replaced_index": result.replaced_index,
+        "output_bytes": report.output_bytes,
+        "width": report.width,
+        "height": report.height,
+        "frame_count": report.frame_count,
+        "num_plays": report.num_plays,
+        "replaced_index": report.replaced_index,
         "frame_input": frame_value,
         "frame_base": base,
-        "delays": [{"delay_num": n, "delay_den": d} for n, d in result.delays],
+        "delays": [{"delay_num": n, "delay_den": d} for n, d in report.delays],
         "source_apng": os.path.basename(apng_file.filename or ""),
         "source_png": os.path.basename(png_file.filename or ""),
         "download_url": url_for("download_job", job_id=job_id),
@@ -181,9 +197,9 @@ def process_uploads() -> Dict[str, Any]:
     (job_dir / "meta.json").write_text(
         json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
     log.info("任务 %s 完成：成片 %d 字节，帧 %d/%d，循环 %d",
-             job_id, result.output_bytes, index, result.frame_count,
-             result.num_plays)
-    return {"meta": meta, "result": result}
+             job_id, report.output_bytes, index, report.frame_count,
+             report.num_plays)
+    return {"meta": meta, "report": report, "job_dir": job_dir}
 
 
 def error_payload(exc: ValidationError) -> Dict[str, Any]:
@@ -252,11 +268,10 @@ def process_form():
         ), 422
 
     meta = job["meta"]
-    result = job["result"]
     return render_template(
         "result.html",
         meta=meta,
-        result=result,
+        result=job["report"],
         download_url=meta["download_url"],
         back_url=url_for("index"),
     )
@@ -283,8 +298,9 @@ def replace_direct():
         log.warning("直接换帧接口失败：%s", exc)
         return jsonify(error_payload(exc)), 422
     meta = job["meta"]
+    output_path = job["job_dir"] / "output.apng"
     return send_file(
-        io.BytesIO(job["result"].output),
+        output_path,
         mimetype="image/apng",
         as_attachment=True,
         download_name=meta["output_name"],
