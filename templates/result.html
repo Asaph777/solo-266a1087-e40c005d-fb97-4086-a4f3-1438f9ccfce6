@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>换帧完成 · 成片已生成</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+<header class="site">
+  <div class="wrap">
+    <div class="brand-row">
+      <div class="brand-mark">✅</div>
+      <div>
+        <h1>换帧完成，成片可下载</h1>
+        <p>两份输入均已校验到末尾；目标帧已与替换图逐像素对齐，其余帧合成画面保持原样。</p>
+      </div>
+    </div>
+  </div>
+</header>
+
+<main class="wrap">
+  <section class="result-hero">
+    <div class="ok-icon">✓</div>
+    <div>
+      <h2>APNG 已生成</h2>
+      <p>
+        源 APNG：<span class="mono">{{ meta.source_apng }}</span> ｜
+        替换图：<span class="mono">{{ meta.source_png }}</span><br>
+        替换帧：第 {{ meta.replaced_index }} 帧（0 基索引；
+        输入帧号 {{ meta.frame_input }}，计数方式 {{ '从 1 开始' if meta.frame_base == 'one' else '0 基' }}）
+      </p>
+    </div>
+    <div class="byte-box">
+      <div class="b-label">成片字节数（output size）</div>
+      <div class="b-num">{{ meta.output_bytes }}</div>
+      <div class="b-human">{{ meta.output_bytes | human_bytes }} · image/apng</div>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>📋 成片元信息（与原动画核对）</h2>
+    <div class="meta-grid">
+      <div class="meta-cell">
+        <div class="m-label">画布尺寸</div>
+        <div class="m-value">{{ meta.width }} × {{ meta.height }}</div>
+      </div>
+      <div class="meta-cell">
+        <div class="m-label">帧数</div>
+        <div class="m-value">{{ meta.frame_count }} <span style="font-size:13px;color:var(--ink-soft)">（照旧）</span></div>
+      </div>
+      <div class="meta-cell">
+        <div class="m-label">循环次数 acTL num_plays</div>
+        <div class="m-value">{{ '无限循环 (0)' if meta.num_plays == 0 else meta.num_plays }}</div>
+      </div>
+      <div class="meta-cell">
+        <div class="m-label">输出文件名</div>
+        <div class="m-value mono" style="font-size:13px;word-break:break-all">{{ meta.output_name }}</div>
+      </div>
+    </div>
+
+    <table class="delay">
+      <thead>
+        <tr>
+          <th>帧序（0 基）</th>
+          <th>时长 delay_num / delay_den</th>
+          <th>秒数</th>
+          <th>处置 / 混合（成片）</th>
+          <th>状态</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for d in meta.delays %}
+        <tr class="{{ 'target-row' if loop.index0 == meta.replaced_index else '' }}">
+          <td><b>帧 {{ loop.index0 }}</b></td>
+          <td class="mono">{{ d.delay_num }} / {{ d.delay_den }}</td>
+          <td>{{ '%.3f'|format(d.delay_num / (d.delay_den if d.delay_den != 0 else 100)) }} s</td>
+          <td>dispose=NONE(0) / blend=SOURCE(0)</td>
+          <td>
+            {% if loop.index0 == meta.replaced_index %}
+              <span class="tag target">已替换为替换图</span>
+            {% else %}
+              <span class="tag keep">合成像素保持原样</span>
+            {% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+
+    <div class="actions-row">
+      <a class="btn teal" href="{{ download_url }}" download="{{ meta.output_name }}">⬇️ 下载成片 APNG（{{ meta.output_bytes }} 字节）</a>
+      <a class="btn ghost" href="{{ back_url }}">🔄 处理另一个动画</a>
+      <a class="btn ghost" href="{{ url_for('job_meta', job_id=meta.job_id) }}">查看任务 JSON</a>
+    </div>
+  </section>
+
+  <section class="preview-section">
+    <h3>🖼️ 替换图（目标帧必须与它一致）</h3>
+    <div class="repl-row">
+      <div class="frame-card target">
+        <div class="img-wrap"><img src="{{ result.replacement_thumb }}" alt="替换图预览"></div>
+        <div class="cap"><b>替换 PNG</b><span>{{ meta.width }}×{{ meta.height }} RGBA</span></div>
+      </div>
+      <div class="note-box" style="flex:1;min-width:260px">
+        服务端将该 PNG 解码后的 {{ meta.width * meta.height * 4 }} 字节 RGBA
+        直接作为第 {{ meta.replaced_index }} 帧的合成画面重新无损编码；
+        下载后可用任意 APNG 解码器回读，该帧像素与替换图逐字节相同。
+      </div>
+    </div>
+  </section>
+
+  <section class="preview-section">
+    <h3>🎬 成片各帧回读预览（全画布合成结果）</h3>
+    <div class="preview-grid">
+      {% for uri in result.output_thumbs %}
+      <div class="frame-card {{ 'target' if loop.index0 == meta.replaced_index else '' }}">
+        <div class="img-wrap"><img src="{{ uri }}" alt="成片帧 {{ loop.index0 }}"></div>
+        <div class="cap">
+          <span><b>帧 {{ loop.index0 }}</b> · {{ '%.3f'|format(meta.delays[loop.index0].delay_num / (meta.delays[loop.index0].delay_den if meta.delays[loop.index0].delay_den != 0 else 100)) }}s</span>
+          {% if loop.index0 == meta.replaced_index %}<span class="tag target">已替换</span>{% else %}<span class="tag keep">原样</span>{% endif %}
+        </div>
+      </div>
+      {% endfor %}
+    </div>
+    <div class="note-box">
+      成片中每一帧都以铺满画布的全画布 SOURCE/NONE 帧重编码：被替换帧显示替换图；
+      其余帧显示的整幅 RGBA 与原动画对应帧的合成结果完全一致（PNG 无损）。
+    </div>
+  </section>
+
+  <footer class="site-foot">
+    任务 ID：<span class="mono">{{ meta.job_id }}</span> ｜ 下载链接在服务端任务目录保留，可重复下载。
+  </footer>
+</main>
+</body>
+</html>

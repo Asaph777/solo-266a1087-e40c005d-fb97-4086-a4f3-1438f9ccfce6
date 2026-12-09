@@ -1,0 +1,22 @@
+services:
+  apng-frame-replace:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: apng-frame-replace:latest
+    container_name: apng-frame-replace
+    ports:
+      - "${HOST_PORT:-8000}:8000"
+    environment:
+      - PORT=8000
+      - HOST=0.0.0.0
+      - JOBS_DIR=/data/jobs
+      - SAMPLES_DIR=/app/samples
+      - MAX_UPLOAD_MB=64
+    volumes:
+      - apng_jobs:/data/jobs
+    restart: unless-stopped
+
+volumes:
+  apng_jobs:
+    name: apng-frame-replace-jobs

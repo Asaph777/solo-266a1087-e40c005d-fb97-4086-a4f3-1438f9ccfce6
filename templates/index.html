@@ -1,0 +1,179 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>展馆讲解动画 · APNG 单帧替换工具</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+<header class="site">
+  <div class="wrap">
+    <div class="brand-row">
+      <div class="brand-mark">🎞️</div>
+      <div>
+        <h1>展馆讲解动画 · APNG 换帧工作台</h1>
+        <p>上传 APNG 与同画布的静态 PNG，按帧号整幅替换，下载可播放的新 APNG。</p>
+      </div>
+    </div>
+    <div class="badges">
+      <span class="badge">输入限 8 位</span>
+      <span class="badge">非隔行</span>
+      <span class="badge">RGBA</span>
+      <span class="badge">逐 chunk CRC 校验到文件末尾</span>
+      <span class="badge">帧数 / 时长 / 循环次数原样保留</span>
+    </div>
+  </div>
+</header>
+
+<main class="wrap">
+  <div class="layout">
+    <section class="card">
+      <h2>① 上传并指定帧号</h2>
+      <p class="sub">两份文件都会完整解析、校验与解码；全部通过后才会生成并开放下载。</p>
+
+      {% if errors %}
+      <div class="alert error" role="alert">
+        <h3>❌ 处理失败，请按下列位置修正后重试</h3>
+        <ul>
+          {% for e in errors %}
+          <li>
+            <span class="err-loc">{{ e.location }}</span>
+            <strong>{{ e.message }}</strong>
+            {% if e.code %}<div style="margin-top:3px;font-size:12px;opacity:.75">错误码：{{ e.code }}</div>{% endif %}
+          </li>
+          {% endfor %}
+        </ul>
+      </div>
+      {% endif %}
+
+      <form method="post" action="{{ url_for('process_form') }}"
+            enctype="multipart/form-data" id="replace-form">
+        <div class="field">
+          <label>APNG 动画文件 <span class="hint">（含全部帧；首帧为铺满画布的默认图）</span></label>
+          <label class="file-drop" for="apng-input">
+            <span class="fd-title">📦 选择 APNG 文件</span>
+            <span class="fd-name" id="apng-name">未选择文件</span>
+            <span class="fd-meta">.apng / .png 容器均可，需为 8 位非隔行 RGBA</span>
+            <input id="apng-input" name="apng" type="file"
+                   accept=".apng,.png,image/png,image/apng" required>
+          </label>
+        </div>
+
+        <div class="field">
+          <label>替换用静态 PNG <span class="hint">（与 APNG 画布宽高完全一致）</span></label>
+          <label class="file-drop" for="png-input">
+            <span class="fd-title">🖼️ 选择替换 PNG</span>
+            <span class="fd-name" id="png-name">未选择文件</span>
+            <span class="fd-meta">必须是 8 位、非隔行、RGBA；新帧成片像素将与它逐字节一致</span>
+            <input id="png-input" name="png" type="file"
+                   accept=".png,image/png" required>
+          </label>
+        </div>
+
+        <div class="field">
+          <label>帧号</label>
+          <div class="row-2">
+            <input type="text" inputmode="numeric" name="frame" id="frame-input"
+                   value="{{ frame_value }}" placeholder="例如 1" required>
+            <div class="radio-group" role="radiogroup" aria-label="帧号计数方式">
+              <label class="radio-pill">
+                <input type="radio" name="base" value="zero"
+                       {% if frame_base != 'one' %}checked{% endif %}>
+                0 基索引（0 = 首帧，程序/APNG 顺序）
+              </label>
+              <label class="radio-pill">
+                <input type="radio" name="base" value="one"
+                       {% if frame_base == 'one' %}checked{% endif %}>
+                从 1 开始（第 1 帧 = 首帧）
+              </label>
+            </div>
+          </div>
+          <div class="hint" style="margin-top:7px">
+            样例 <span class="mono">local_frame_depends_prev.apng</span> 共 3 帧，画错的是第 2 帧：
+            选「0 基索引」填 <b>1</b>；或选「从 1 开始」填 <b>2</b>。
+          </div>
+        </div>
+
+        <button class="btn" type="submit">🔍 校验并生成成片</button>
+        <p class="hint" style="margin-top:10px;text-align:center">
+          上传总量上限 {{ max_upload_mb }} MB；任务在服务端临时目录生成，下载链接仅对本次任务有效。
+        </p>
+      </form>
+
+      <details class="api">
+        <summary>开发者：JSON API 与 curl 示例</summary>
+        <pre class="code">curl -sS -X POST http://localhost:8000/api/replace \
+  -F "apng=@samples/local_frame_depends_prev.apng" \
+  -F "png=@samples/replacement_160x120.png" \
+  -F "frame=1" -F "base=zero"
+# 返回 ok / output_bytes / download_url 等；失败返回 errors[].file 与 errors[].offset
+
+# 或直接拿到成片二进制：
+curl -sS -X POST http://localhost:8000/replace \
+  -F "apng=@samples/local_frame_depends_prev.apng" \
+  -F "png=@samples/replacement_160x120.png" \
+  -F "frame=1" -o out.apng
+
+curl -OJ http://localhost:8000/download/&lt;job_id&gt;</pre>
+      </details>
+    </section>
+
+    <aside class="side">
+      <section class="card" style="margin-bottom:22px">
+        <h3>📂 随附样例（可直接下载试用）</h3>
+        {% for s in samples %}
+        <div class="sample-item">
+          <div class="s-name">{{ s.name }}</div>
+          {% if s.note %}<div class="s-note">{{ s.note }}</div>{% endif %}
+          <div class="s-actions">
+            <a href="{{ s.url }}" download>⬇️ 下载样例</a>
+            <span class="s-size">{{ '%.1f'|format(s.size / 1024) }} KB</span>
+          </div>
+        </div>
+        {% else %}
+        <p class="hint">未发现 samples/ 目录或样例文件。</p>
+        {% endfor %}
+      </section>
+
+      <section class="card">
+        <h3>🛠️ 命令行 / Docker</h3>
+        <p class="s-note" style="font-size:13px;color:var(--ink-soft)">
+          也可不经过网页直接使用核心工具：
+        </p>
+        <pre class="code">python3 apng_codec.py inspect samples/local_frame_depends_prev.apng
+
+python3 apng_codec.py replace \
+  --apng samples/local_frame_depends_prev.apng \
+  --png  samples/replacement_160x120.png \
+  --frame 1 --base zero \
+  --out /tmp/out.apng --report /tmp/r.json
+
+docker compose up --build</pre>
+      </section>
+    </aside>
+  </div>
+
+  <footer class="site-foot">
+    APNG 换帧工作台 · 严格块校验（截断 / CRC / 帧越界均报文件与字节偏移）· Flask + Docker Compose
+  </footer>
+</main>
+
+<script>
+  function bindFile(inputId, nameId) {
+    const input = document.getElementById(inputId);
+    const name = document.getElementById(nameId);
+    input.addEventListener('change', () => {
+      if (input.files && input.files.length) {
+        const f = input.files[0];
+        name.textContent = f.name + '（' + (f.size / 1024).toFixed(1) + ' KB）';
+      } else {
+        name.textContent = '未选择文件';
+      }
+    });
+  }
+  bindFile('apng-input', 'apng-name');
+  bindFile('png-input', 'png-name');
+</script>
+</body>
+</html>
